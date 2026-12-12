@@ -7,8 +7,8 @@ file(GLOB INPUTNDSESSION_HEADERS include/*.hpp)
 add_library(InputNDSession STATIC ${INPUTNDSESSION_SOURCES})
 
 # Set C++20 for this library
-set_property(TARGET InputNDSession PROPERTY CXX_STANDARD 20)
-set_property(TARGET InputNDSession PROPERTY CXX_STANDARD_REQUIRED ON)
+#set_property(TARGET InputNDSession PROPERTY CXX_STANDARD 20)
+#set_property(TARGET InputNDSession PROPERTY CXX_STANDARD_REQUIRED ON)
 
 # Public include directories - these will be propagated to targets that link to MyNDSession
 target_include_directories(InputNDSession 

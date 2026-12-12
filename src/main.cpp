@@ -1,3 +1,5 @@
+#include <iostream>
+
 #include "NDSession.hpp"
 #include "DesktopDuplication.hpp"
 #include "D2DRenderer.hpp"
@@ -10,7 +12,6 @@
 #include <WtsApi32.h>
 #include <conio.h>
 #include <d3d11.h>
-#include <iostream>
 #include <thread>
 #include <chrono>
 #include <wincodec.h>
@@ -569,7 +570,7 @@ public:
 
             frames++;
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::seconds>(now - lastTime).count() >= 1) {
+            if (false && std::chrono::duration_cast<std::chrono::seconds>(now - lastTime).count() >= 1) {
                 std::cout << "\r                                                                                                       \r";
                 std::cout << "FPS: " << frames << " | FlagWait: " << FlagWaitTotal.count() / frames
                           << "us | Decompress: " << DecompressTotal.count() / frames
@@ -675,7 +676,7 @@ public:
             
             frames++;
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::seconds>(now - lastTime).count() >= 1) {
+            if (false && std::chrono::duration_cast<std::chrono::seconds>(now - lastTime).count() >= 1) {
                 std::cout << "\r                                                                                                                \r";
                 std::cout << "FPS: " << frames << " | FlagWait: " << FlagWaitTotal.count() / frames
                           << "us | Decompress: " << DecompressTotal.count() / frames

@@ -7,8 +7,8 @@ file(GLOB D2DPRESENTATION_HEADERS include/*.hpp)
 add_library(D2DPresentation STATIC ${D2DPRESENTATION_SOURCES})
 
 # Set C++20 for this library
-set_property(TARGET D2DPresentation PROPERTY CXX_STANDARD 20)
-set_property(TARGET D2DPresentation PROPERTY CXX_STANDARD_REQUIRED ON)
+#set_property(TARGET D2DPresentation PROPERTY CXX_STANDARD 20)
+#set_property(TARGET D2DPresentation PROPERTY CXX_STANDARD_REQUIRED ON)
 
 # Public include directories - these will be propagated to targets that link to MyNDSession
 target_include_directories(D2DPresentation 

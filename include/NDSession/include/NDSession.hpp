@@ -8,7 +8,12 @@
 #include <WS2tcpip.h>
 #include <ndsupport.h>
 #include <variant>
-#include <iostream>
+#include <vector>
+
+
+#define RING_CTXT_START 0x0000
+#define RING_SYNC_SEND_CTXT ((void*)0x9999)
+#define RING_SYNC_RECV_CTXT ((void*)0x999A)
 
 #define RECV_CTXT ((void*)0x1000)
 #define SEND_CTXT ((void*)0x2000)
@@ -18,6 +23,11 @@
 struct PeerInfo {
     UINT64 remoteAddr;
     UINT32 remoteToken;
+};
+struct RingBuf {
+    void* pBuf;
+    ULONG bufSize;
+    void* requestContext;
 };
 
 class NDSessionBase {
@@ -37,6 +47,12 @@ class NDSessionBase {
     HANDLE m_hAdapterFile = nullptr;
     DWORD m_Buf_Len = 0;
     void* m_Buf = nullptr;
+
+    short m_Credit = -1;
+    unsigned short m_CurCredit = 0;
+    unsigned short m_CreditSync = 0;
+    std::vector<RingBuf> m_RingBuf;
+
     IND2MemoryWindow *m_pMw = nullptr;
     OVERLAPPED m_Ov{};
 
@@ -59,6 +75,7 @@ class NDSessionBase {
 
     HRESULT CreateMR();
     HRESULT RegisterDataBuffer(DWORD bufferLength, ULONG type);
+    HRESULT RegisterDataBuffer(DWORD bufferLength, ULONG type, unsigned short nCredit);
     HRESULT RegisterDataBuffer(void *pBuffer, DWORD bufferLength, ULONG type);
     [[deprecated("Temporarily disabled")]]
     HRESULT CreateCQ(DWORD depth);
@@ -78,8 +95,14 @@ class NDSessionBase {
     DWORD PrepareSge(ND2_SGE *pSge, const DWORD nSge, char* pBuf, ULONG buffSize, ULONG headerSize, UINT32 memoryToken);
 
     HRESULT PostReceive(const ND2_SGE* Sge, const DWORD nSge, void *requestContext = nullptr);
+    HRESULT PostReceiveWithRingBuf(const ND2_SGE* Sge, const DWORD nSge, void *requestContext = nullptr);
+    HRESULT PostReceiveWORingBuf(const ND2_SGE* Sge, const DWORD nSge, void *requestContext = nullptr);
 
+    //std::function<HRESULT(const ND2_SGE*, const ULONG, UINT64, UINT32, DWORD, void*)> Send;
     HRESULT Send(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext = nullptr);
+    HRESULT SendWORingBuf(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext = nullptr);
+    HRESULT SendWithRingBuf(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext = nullptr);
+
     HRESULT Write(const ND2_SGE* Sge, const ULONG nSge, UINT64 remoteAddr, UINT32 remoteToken, DWORD flags, void *requestContext = nullptr);
     HRESULT Read(const ND2_SGE* Sge, const ULONG nSge, UINT64 remoteAddr, UINT32 remoteToken, DWORD flags, void *requestContext = nullptr);
 
@@ -90,10 +113,16 @@ class NDSessionBase {
     ND2_RESULT WaitForCompletion(ULONG notifyFlag, bool bBlocking = true);
     ND2_RESULT WaitForCompletion(IND2CompletionQueue* pCq, OVERLAPPED* pOv, ULONG notifyFlag, bool bBlocking = true);
     HRESULT WaitForCompletion();
-    bool WaitForCompletionAndCheckContext(void *expectedContext, ULONG notifyFlag = ND_CQ_NOTIFY_ANY);
 
+    bool WaitForCompletionAndCheckContext(void *expectedContext, ULONG notifyFlag = ND_CQ_NOTIFY_ANY);
     bool WaitForEventNotificationWithTimeout(IND2CompletionQueue* pCq, OVERLAPPED* pOv, ULONG notifyFlag, DWORD timeoutMs);
     ND2_RESULT WaitForCompletionWithTimeout(IND2CompletionQueue* pCq, OVERLAPPED* pOv, ULONG notifyFlag, DWORD timeoutMs, bool& didTimedOut);
+
+    // QP command binds for RingBuf=T
+    using SendFn = HRESULT (NDSessionBase::*)(const ND2_SGE*, const ULONG, ULONG, void*);
+    SendFn m_Send = nullptr;
+    using PostRecvFn = HRESULT (NDSessionBase::*)(const ND2_SGE*, const DWORD, void*);
+    PostRecvFn m_PostRecv = nullptr;
 
     std::variant<HRESULT, ND2_RESULT> Bind(DWORD bufferLength, ULONG type, void *context = nullptr);
     std::variant<HRESULT, ND2_RESULT> Bind(const void *pBuf, DWORD BufferLength, ULONG type, void *context = nullptr);

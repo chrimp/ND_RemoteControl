@@ -33,7 +33,7 @@ bool InputNDSessionServer::Setup(char* localAddr) {
     m_MaxSge = info.MaxInitiatorSge;
 
     constexpr DWORD initDepth = 4;
-    constexpr DWORD recvDepth = 4;
+    constexpr DWORD recvDepth = 32;
 
     HRESULT hr = CreateCQ(&m_pReceiveCq, recvDepth);
     if (FAILED(hr)) {
@@ -51,7 +51,7 @@ bool InputNDSessionServer::Setup(char* localAddr) {
     if (FAILED(CreateMR())) std::terminate();
 
     ULONG flags = ND_MR_FLAG_ALLOW_LOCAL_WRITE | ND_MR_FLAG_ALLOW_REMOTE_WRITE;
-    if (FAILED(RegisterDataBuffer(INPUT_EVENT_BUFFER_SIZE, flags))) std::terminate();
+    if (FAILED(RegisterDataBuffer(INPUT_EVENT_BUFFER_SIZE, flags, 32))) std::terminate(); // Placeholder. Use adapter's command depth.
 
     if (FAILED(CreateListener())) std::terminate();
     if (FAILED(CreateConnector())) std::terminate();
@@ -108,6 +108,15 @@ void InputNDSessionServer::ExchangePeerInfo() {
     }
 
     memset(m_Buf, 0, INPUT_EVENT_BUFFER_SIZE);
+
+    if (m_Credit > 1) {
+        for (int i = 0; i < 16; i++) {
+            HRESULT hr = PostReceiveWORingBuf(nullptr, 0, RING_SYNC_RECV_CTXT);
+            if (FAILED(hr)) {
+                std::cerr << "Failed to post receive for RING_SYNC_RECV_CTXT: " << std::hex << hr << std::endl;
+            }
+        }
+    }
 }
 
 static UINT KeyFlags = 0;
@@ -234,24 +243,23 @@ void InputNDSessionServer::SendEvent(RAWINPUT input) {
 }
 
 void InputNDSessionServer::Loop() { //MARK: Remove flagging
-    Packet* packet = reinterpret_cast<Packet*>(reinterpret_cast<uint8_t*>(m_Buf) + 1);
-    packet->mouse = { 0, 0, 0, 0 };
-    packet->key = { 0, 2 }; // 2 - nothing
+    Packet* packet = nullptr;
+    //packet->mouse = { 0, 0, 0, 0 };
+    //packet->key = { 0, 2 }; // 2 - nothing
 
-    ND2_SGE flagSge = { m_Buf, 1, m_pMr->GetLocalToken() };
-    ND2_SGE sge = { reinterpret_cast<uint8_t*>(m_Buf) + 1, sizeof(Packet), m_pMr->GetLocalToken() };
-    volatile uint8_t* flag = reinterpret_cast<uint8_t*>(m_Buf);
-    flag[0] = 0; // Reset flag
-    _mm_clflush(m_Buf);
-    _mm_sfence();
-    
     // m_Mouse now accumulates mouse deltas, so no need to calculate delta. Just reset it.
 
     auto flagWaitTotal = std::chrono::microseconds(0);
+    auto lastCheck = std::chrono::steady_clock::now();
+    int count = 0;
+
+    ND2_SGE packetSge = { reinterpret_cast<uint8_t*>(m_RingBuf[m_CurCredit].pBuf), sizeof(Packet), m_pMr->GetLocalToken() };
 
     while (m_isRunning && !g_shouldQuit.load()) {
         WaitForSingleObject(m_hCallbackEvent, INFINITE);
         //delta = {m_Mouse.x.exchange(0), m_Mouse.y.exchange(0)};
+
+        packet = reinterpret_cast<Packet*>(reinterpret_cast<uint8_t*>(m_RingBuf[m_CurCredit].pBuf));
 
         packet->mouse = {
             m_Mouse.x.exchange(0),
@@ -268,7 +276,7 @@ void InputNDSessionServer::Loop() { //MARK: Remove flagging
         };
     
         //ND2_SGE sge = { m_Buf, INPUT_EVENT_BUFFER_SIZE, m_pMr->GetLocalToken() };
-        if (FAILED(Send(&sge, 1, 0, SEND_CTXT))) {
+        if (FAILED(Send(&packetSge, 1, 0, m_RingBuf[m_CurCredit].requestContext))) {
             std::cerr << "INPUT: " << "Send failed." << std::endl;
             return;
         }
@@ -290,12 +298,12 @@ void InputNDSessionServer::Loop() { //MARK: Remove flagging
         // But it is. Maybe it's just slow and letting DMA is more faster?
         // Maybe it's just friggin' hot to do things itself, I don't have fan attached to the card.
 
-        if (!WaitForCompletionAndCheckContext(SEND_CTXT)) {
+        if (!WaitForCompletionAndCheckContext(m_RingBuf[m_CurCredit].requestContext)) {
             std::cerr << "INPUT: " << "WaitForCompletion for send failed." << std::endl;
             break;
         }
         
-        /*
+        
         auto now = std::chrono::steady_clock::now();
         if (now - lastCheck > std::chrono::seconds(1)) {
             std::cout << "\r                                                                               \r" << std::flush;
@@ -303,7 +311,7 @@ void InputNDSessionServer::Loop() { //MARK: Remove flagging
             lastCheck = now;
             count = 0;
         }
-        */
+        
     }
     g_shouldQuit.store(true);
 }
@@ -419,7 +427,7 @@ bool InputNDSessionClient::Setup(const char* localAddr) {
     ND2_ADAPTER_INFO info = GetAdapterInfo();
     if (info.AdapterId == 0) std::terminate();
 
-    constexpr DWORD recvDepth = 32;
+    constexpr DWORD recvDepth = 64;
     constexpr DWORD initDepth = 4;
 
     HRESULT hr = CreateCQ(&m_pReceiveCq, recvDepth);
@@ -437,7 +445,7 @@ bool InputNDSessionClient::Setup(const char* localAddr) {
     if (FAILED(CreateMR())) std::terminate();
 
     ULONG flags = ND_MR_FLAG_ALLOW_LOCAL_WRITE | ND_MR_FLAG_ALLOW_REMOTE_WRITE;
-    if (FAILED(RegisterDataBuffer(INPUT_EVENT_BUFFER_SIZE, flags))) std::terminate();
+    if (FAILED(RegisterDataBuffer(INPUT_EVENT_BUFFER_SIZE, flags, 32))) std::terminate();
     if (FAILED(CreateConnector())) std::terminate();
 
     return true;
@@ -514,26 +522,36 @@ void InputNDSessionClient::Loop() { //MARK: Remove flagging
     unsigned int count = 0;
     unsigned char sgeCount = 0;
 
-    ND2_SGE sge = { reinterpret_cast<uint8_t*>(m_Buf) + 1, sizeof(Packet), m_pMr->GetLocalToken() };
-    for (int i = 0; i < 20; i++) {
-        HRESULT hr = PostReceive(&sge, 1, RECV_CTXT);
-        if (FAILED(hr)) {
-            std::cerr << "INPUT: " << "PostReceive failed." << std::hex << hr << std::endl;
+    for (m_CurCredit = 2; m_CurCredit < m_Credit; m_CurCredit++) {
+        ND2_SGE sge = { m_RingBuf[m_CurCredit].pBuf, m_RingBuf[m_CurCredit].bufSize, m_pMr->GetLocalToken() };
+        if (FAILED(PostReceiveWORingBuf(&sge, 1, m_RingBuf[m_CurCredit].requestContext))) {
+            std::cerr << "INPUT: " << "PostReceive for ring buffer failed." << std::endl;
             return;
-        }
+        }        
     }
+    m_CurCredit = 0;
+    ND2_SGE sge = { m_RingBuf[m_CurCredit].pBuf, m_RingBuf[m_CurCredit].bufSize, m_pMr->GetLocalToken() };
+    if (FAILED(PostReceive(&sge, 1, m_RingBuf[m_CurCredit].requestContext))) {
+        std::cerr << "INPUT: " << "PostReceive for ring buffer failed." << std::endl;
+        return;
+    }
+    m_CurCredit = 1;
+    sge = { m_RingBuf[m_CurCredit].pBuf, m_RingBuf[m_CurCredit].bufSize, m_pMr->GetLocalToken() };
+    if (FAILED(PostReceive(&sge, 1, m_RingBuf[m_CurCredit].requestContext))) {
+        std::cerr << "INPUT: " << "PostReceive for ring buffer failed." << std::endl;
+        return;
+    }
+    m_CurCredit = 2;
 
-    uint8_t* flag = reinterpret_cast<uint8_t*>(m_Buf); // 0 = Cannot accomodate 1 = Good to go
     Packet* received = reinterpret_cast<Packet*>(reinterpret_cast<uint8_t*>(m_Buf) + 1);
+
+    ND2_SGE packetSge = { m_RingBuf[m_CurCredit].pBuf, m_RingBuf[m_CurCredit].bufSize, m_pMr->GetLocalToken() };
 
     if (!m_isTest) {
         while (m_isRunning && !g_shouldQuit.load()) {
-            bool didTimedOut = false;
-            if (!WaitForCompletionAndCheckContextWithTimeout(RECV_CTXT, didTimedOut)) {
-                std::cerr << "INPUT: " << "WaitForCompletion for PostReceive failed." << std::endl;
+            if (!WaitForCompletionAndCheckContext(m_RingBuf[m_CurCredit].requestContext)) {
+                std::cerr << "INPUT: " << "WaitForCompletion failed." << std::endl;
                 break;
-            } else if (didTimedOut) {
-                continue;
             }
 
             MousePacket mouse = received->mouse;
@@ -717,7 +735,7 @@ void InputNDSessionClient::Loop() { //MARK: Remove flagging
                 }
             }
 
-            if (FAILED(PostReceive(&sge, 1, RECV_CTXT))) {
+            if (FAILED(PostReceive(&packetSge, 1, m_RingBuf[m_CurCredit].requestContext))) {
                 std::cerr << "INPUT: " << "PostReceive failed." << std::endl;
                 break;
             }
@@ -737,15 +755,11 @@ void InputNDSessionClient::Loop() { //MARK: Remove flagging
         unsigned int count = 0;
 
         while (m_isRunning && !g_shouldQuit.load()) {
-            bool didTimedOut = false;
-            if (!WaitForCompletionAndCheckContextWithTimeout(RECV_CTXT, didTimedOut)) {
-                std::cerr << "INPUT: " << "WaitForCompletion for PostReceive failed." << std::endl;
+            if (!WaitForCompletionAndCheckContext(m_RingBuf[m_CurCredit].requestContext)) {
+                std::cerr << "INPUT: " << "WaitForCompletion failed." << std::endl;
                 break;
-            } else if (didTimedOut) {
-                // Connection is healthy
-                continue;
             }
-
+            
             MousePacket mouse = received->mouse;
             KeyPacket key = received->key;
             m_Packet = { mouse, key };
@@ -756,7 +770,7 @@ void InputNDSessionClient::Loop() { //MARK: Remove flagging
 
             count++;
 
-            if (FAILED(PostReceive(&sge, 1, RECV_CTXT))) {
+            if (FAILED(PostReceive(&packetSge, 1, m_RingBuf[m_CurCredit].requestContext))) {
                 std::cerr << "INPUT: " << "PostReceive failed." << std::endl;
                 break;
             }
@@ -843,7 +857,7 @@ bool InputNDSessionClient::WaitForCompletionAndCheckContext(void *expectedContex
     IND2CompletionQueue* pCq;
     OVERLAPPED* pOv;
 
-    if (expectedContext == RECV_CTXT) {
+    if (expectedContext == RECV_CTXT || (expectedContext >= (void*)0 && expectedContext <= (void*)31)) {
         pCq = m_pReceiveCq;
         pOv = &m_ReceiveOv;
     } else {

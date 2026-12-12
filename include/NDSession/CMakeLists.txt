@@ -7,8 +7,8 @@ file(GLOB NDSESSION_HEADERS include/*.hpp)
 add_library(NDSession STATIC ${NDSESSION_SOURCES})
 
 # Set C++20 for this library
-set_property(TARGET NDSession PROPERTY CXX_STANDARD 20)
-set_property(TARGET NDSession PROPERTY CXX_STANDARD_REQUIRED ON)
+#set_property(TARGET NDSession PROPERTY CXX_STANDARD 20)
+#set_property(TARGET NDSession PROPERTY CXX_STANDARD_REQUIRED ON)
 
 # Public include directories - these will be propagated to targets that link to MyNDSession
 target_include_directories(NDSession 

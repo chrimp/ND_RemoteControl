@@ -5,6 +5,16 @@
 #include <iostream>
 #include <minwinbase.h>
 #include <stdexcept>
+#include <print>
+#include <iostream>
+
+#ifdef _DEBUG
+#ifdef FAILED
+#undef FAILED
+#define FAILED(hr) \
+    ((hr) < 0 ? (std::cout << std::hex << hr, throw std::exception(), true) : false)
+#endif
+#endif
 
 
 template<typename T>
@@ -19,6 +29,8 @@ void SafeRelease(T*& p) {
 NDSessionBase::NDSessionBase() {
     //RtlZeroMemory(&m_ReceiveOv, sizeof(m_ReceiveOv));
     //RtlZeroMemory(&m_InitiatorOv, sizeof(m_InitiatorOv));
+    m_Send = &NDSessionBase::SendWORingBuf;
+    m_PostRecv = &NDSessionBase::PostReceiveWORingBuf;
 }
 
 NDSessionBase::~NDSessionBase() {
@@ -64,7 +76,77 @@ HRESULT NDSessionBase::RegisterDataBuffer(DWORD bufferLength, ULONG type) {
         return E_OUTOFMEMORY;
     }
 
+    m_Send = &NDSessionBase::SendWORingBuf;
+
     return RegisterDataBuffer(m_Buf, m_Buf_Len, type);
+}
+
+HRESULT NDSessionBase::RegisterDataBuffer(DWORD bufferLength, ULONG type, unsigned short nCredit) {
+    if (nCredit == 0 || nCredit == 1) {
+        return E_INVALIDARG;
+    }
+
+    if (m_Credit == -1) {
+        DWORD allocSize = bufferLength * nCredit;
+        void* pBuf = VirtualAlloc(nullptr, allocSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+        HRESULT hr = m_pMr->Register(pBuf, allocSize, type, &m_InitiatorOv);
+        if (hr == ND_PENDING) {
+            hr = m_pMr->GetOverlappedResult(&m_InitiatorOv, true);
+        }
+        if (FAILED(hr)) {
+            std::cerr << "Failed to register memory region for ring buffer: " << std::hex << hr << std::endl;
+            #ifdef _DEBUG
+            abort();
+            #endif
+            return hr;
+        }
+
+        m_Buf = pBuf;
+
+        for (int i = 0; i < nCredit; i++) {
+            RingBuf ringBuf;
+            ringBuf.bufSize = bufferLength;
+            ringBuf.pBuf = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(pBuf) + i * bufferLength);
+            ringBuf.requestContext = reinterpret_cast<void*>(i);
+
+            if (!ringBuf.pBuf) {
+                std::cerr << "Failed to allocate memory for ring buffer." << std::endl;
+                return E_OUTOFMEMORY;
+            }
+
+            m_RingBuf.push_back(ringBuf);
+        }
+
+        m_Credit = nCredit;
+        m_CreditSync = m_Credit / 2;
+        m_CurCredit = 1;
+
+        m_Send = &NDSessionBase::SendWithRingBuf;
+        m_PostRecv = &NDSessionBase::PostReceiveWithRingBuf;
+
+        return S_OK;
+    }
+
+    for (auto& ringBuf : m_RingBuf) {
+        if (ringBuf.pBuf) {
+            HRESULT hr = m_pMr->Deregister(&m_InitiatorOv);
+            if (hr == ND_PENDING) {
+                hr = m_pMr->GetOverlappedResult(&m_InitiatorOv, true);
+            } else if (FAILED(hr)) {
+                std::cerr << "Failed to deregister memory region: " << std::hex << hr << std::endl;
+                #ifdef _DEBUG
+                abort();
+                #endif
+                return hr;
+            }
+        }
+    }
+
+    m_RingBuf.clear();
+    m_Credit = -1;
+
+    return RegisterDataBuffer(bufferLength, type, nCredit);
 }
 
 HRESULT NDSessionBase::RegisterDataBuffer(void *pBuf, DWORD bufferLength, ULONG type) {
@@ -239,6 +321,10 @@ void NDSessionBase::DisconnectConnector() {
 void NDSessionBase::DeregisterMemory() {
     m_pMr->Deregister(&m_InitiatorOv);
     m_pMr->GetOverlappedResult(&m_InitiatorOv, true);
+
+    m_Send = &NDSessionBase::SendWORingBuf;
+    m_PostRecv = &NDSessionBase::PostReceiveWORingBuf;
+    m_Credit = -1;
 }
 
 HRESULT NDSessionBase::GetResult(IND2CompletionQueue* pCq, OVERLAPPED* pOv) {
@@ -271,7 +357,35 @@ void NDSessionBase::Shutdown() {
 }
 
 HRESULT NDSessionBase::PostReceive(const ND2_SGE* Sge, const DWORD nSge, void *requestContext) {
+    return (this->*m_PostRecv)(Sge, nSge, requestContext);
+}
+
+HRESULT NDSessionBase::PostReceiveWithRingBuf(const ND2_SGE *Sge, const DWORD nSge, void *requestContext) {
+    if (reinterpret_cast<void*>(m_CurCredit) != requestContext && (requestContext > reinterpret_cast<void*>(m_Credit))) {
+        return PostReceiveWORingBuf(Sge, nSge, requestContext);
+    }
+
+    m_CurCredit = (m_CurCredit + 1) % m_Credit;
+    if (m_CurCredit == m_CreditSync || m_CurCredit == 0) {
+        HRESULT hr = SendWORingBuf(nullptr, 0, 0, RING_SYNC_SEND_CTXT);
+        if (FAILED(hr)) {
+            std::cerr << "Failed to send RING_SYNC_CTXT: " << std::hex << hr << std::endl;
+            return hr;
+        }
+        bool wait = WaitForCompletionAndCheckContext(RING_SYNC_SEND_CTXT);
+        if (!wait) {
+            std::cerr << "Failed to wait for RING_SYNC_CTXT completion." << std::endl;
+            return E_FAIL;
+        }
+    }
+    
     HRESULT hr = m_pQp->Receive(requestContext, Sge, nSge);
+    return hr;
+}
+
+HRESULT NDSessionBase::PostReceiveWORingBuf(const ND2_SGE *Sge, const DWORD nSge, void *requestContext) {
+    HRESULT hr = m_pQp->Receive(requestContext, Sge, nSge);
+    FAILED(hr);
     return hr;
 }
 
@@ -286,7 +400,36 @@ HRESULT NDSessionBase::Read(const ND2_SGE* Sge, const ULONG nSge, UINT64 remoteA
 }
 
 HRESULT NDSessionBase::Send(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext) {
+    return (this->*m_Send)(Sge, nSge, flags, requestContext);
+}
+
+HRESULT NDSessionBase::SendWORingBuf(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext) {
     HRESULT hr = m_pQp->Send(requestContext, Sge, nSge, flags);
+    return hr;
+}
+
+HRESULT NDSessionBase::SendWithRingBuf(const ND2_SGE* Sge, const ULONG nSge, ULONG flags, void* requestContext) {
+    if (reinterpret_cast<void*>(m_CurCredit) != requestContext && (requestContext > reinterpret_cast<void*>(m_Credit))) {
+        return SendWORingBuf(Sge, nSge, flags, requestContext);
+    }
+
+    m_CurCredit = (m_CurCredit + 1) % m_Credit;
+    if (m_CurCredit == m_CreditSync || m_CurCredit == 0) {
+        HRESULT hr = PostReceiveWORingBuf(nullptr, 0, RING_SYNC_RECV_CTXT);
+        if (FAILED(hr)) {
+            std::cerr << "Failed to post receive for RING_SYNC_CTXT: " << std::hex << hr << std::endl;
+            return hr;
+        }
+
+        bool wait = WaitForCompletionAndCheckContext(RING_SYNC_RECV_CTXT);
+        if (!wait) {
+            std::cerr << "Failed to wait for RING_SYNC_CTXT completion." << std::endl;
+            return E_FAIL;
+        }
+    }
+
+
+    HRESULT hr = m_pQp->Send(reinterpret_cast<void*>(m_CurCredit), Sge, nSge, flags);
     return hr;
 }
 
@@ -389,7 +532,7 @@ bool NDSessionBase::WaitForCompletionAndCheckContext(void *expectedContext, ULON
     IND2CompletionQueue* pCq;
     OVERLAPPED* pOv;
 
-    if (expectedContext == RECV_CTXT) {
+    if (expectedContext == RECV_CTXT || expectedContext == RING_SYNC_RECV_CTXT) {
         pCq = m_pReceiveCq;
         pOv = &m_ReceiveOv;
     } else {
@@ -456,7 +599,9 @@ void NDSessionBase::ClearOPs() {
 */
 
 // MARK: NDSessionServerBase
-NDSessionServerBase::NDSessionServerBase() : m_pListen(nullptr) {}
+NDSessionServerBase::NDSessionServerBase() : m_pListen(nullptr) {
+    m_RingBuf.clear();
+}
 NDSessionServerBase::~NDSessionServerBase() {
     SafeRelease(m_pListen);
 }

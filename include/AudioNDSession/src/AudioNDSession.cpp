@@ -5,6 +5,7 @@
 #include <string>
 #include <windows.h>
 #include <Functiondiscoverykeys_devpkey.h>
+#include <iostream>
 
 #ifdef _DEBUG
 #undef FAILED
