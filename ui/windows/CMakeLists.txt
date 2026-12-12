@@ -53,6 +53,7 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 set(FLUTTER_LIBRARY "${FLUTTER_LIBRARY}" PARENT_SCOPE)
 set(FLUTTER_ICU_DATA_FILE "${FLUTTER_ICU_DATA_FILE}" PARENT_SCOPE)
 set(PROJECT_BUILD_DIR "${PROJECT_BUILD_DIR}" PARENT_SCOPE)
+set(AOT_LIBRARY "${AOT_LIBRARY}" PARENT_SCOPE)
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")

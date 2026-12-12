@@ -36,6 +36,11 @@ function(copy_flutter_runtime TARGET)
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${PROJECT_BUILD_DIR}/native_assets/windows"
             "$<TARGET_FILE_DIR:${TARGET}>"
+        COMMAND ${CMAKE_COMMAND}
+            "-DAOT_LIBRARY=${AOT_LIBRARY}"
+            "-DCONFIGURATION=$<CONFIG>"
+            "-DDESTINATION=$<TARGET_FILE_DIR:${TARGET}>/data/app.so"
+            -P "${CMAKE_CURRENT_LIST_DIR}/copy_flutter_aot.cmake"
     )
 endfunction()
 
